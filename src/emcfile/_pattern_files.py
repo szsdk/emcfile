@@ -1504,7 +1504,16 @@ class PatternsSOneH5(PatternsSOneFile):
         accesses and close it on exit. Without a context manager, call
         ``reader.close()`` explicitly when finished.
         """
-        return PatternsSOneH5ReadBuffer(self._fn)
+        cached_idx = (
+            (self._ones, self._multi, self.ones_idx, self.multi_idx)
+            if self._init_idx
+            else None
+        )
+        entry = self._get_accel_entry()
+        cached_stat = (entry.key[2], entry.key[3]) if entry is not None else None
+        return PatternsSOneH5ReadBuffer(
+            self._fn, _cached_idx=cached_idx, _cached_stat=cached_stat
+        )
 
     @property
     def place_ones(self) -> npt.NDArray[np.uint32]:
@@ -1539,7 +1548,19 @@ class PatternsSOneH5(PatternsSOneFile):
 
 
 class PatternsSOneH5ReadBuffer(PatternsSOneH5):
-    def __init__(self, fn: str | Path | H5Path):
+    def __init__(
+        self,
+        fn: str | Path | H5Path,
+        *,
+        _cached_idx: tuple[
+            npt.NDArray[np.uint32],
+            npt.NDArray[np.uint32],
+            npt.NDArray[np.uint64],
+            npt.NDArray[np.uint64],
+        ]
+        | None = None,
+        _cached_stat: tuple[int, int] | None = None,
+    ):
         self._fn = h5path(fn).resolve()
         self._file_handle: h5py.File | None = None
         self._private_entry: H5AccelEntry | None = None
@@ -1566,6 +1587,24 @@ class PatternsSOneH5ReadBuffer(PatternsSOneH5):
             self._private_entry.position_encoding = self.position_encoding
             self.ndim = 2
             self._init_idx = False
+            if _cached_idx is not None and _cached_stat is not None:
+                try:
+                    st = self._fn.fn.stat()
+                    if (
+                        st.st_mtime_ns == _cached_stat[0]
+                        and st.st_size == _cached_stat[1]
+                        and len(_cached_idx[0]) == self.num_data
+                    ):
+                        self._ones, self._multi, self.ones_idx, self.multi_idx = (
+                            _cached_idx
+                        )
+                        self._private_entry.ones = self._ones
+                        self._private_entry.multi = self._multi
+                        self._private_entry.ones_idx = self.ones_idx
+                        self._private_entry.multi_idx = self.multi_idx
+                        self._init_idx = True
+                except OSError:
+                    pass
         except BaseException:
             self.close()
             raise
@@ -2016,6 +2055,53 @@ class PatternsSOneParquet(PatternsSOneFile):
             return int((self.num_data * 2 + self._num_ones + self._num_multi * 2) * I4)
         return super().nbytes
 
+    def init_idx(self) -> None:
+        """Parquet v2 does not require full-file count scans for indexed reads.
+
+        Per-pattern counts (``ones``, ``multi``, ``ones_idx``, ``multi_idx``)
+        are loaded on demand when those attributes are first accessed.
+        """
+        return
+
+    def _ensure_counts_loaded(self) -> None:
+        if self._init_idx:
+            return
+        self._ones, self._multi = self._read_ones_multi()
+        self._ones_idx = _count_offsets(self._ones)
+        self._multi_idx = _count_offsets(self._multi)
+        self._init_idx = True
+
+    def _ensure_offsets_loaded(self) -> None:
+        self._ensure_counts_loaded()
+
+    @property
+    def ones(self) -> npt.NDArray[np.uint32]:
+        self._ensure_counts_loaded()
+        return self._ones
+
+    @property
+    def multi(self) -> npt.NDArray[np.uint32]:
+        self._ensure_counts_loaded()
+        return self._multi
+
+    @property
+    def ones_idx(self) -> npt.NDArray[np.uint64]:  # type: ignore[override]
+        self._ensure_counts_loaded()
+        return self._ones_idx
+
+    @ones_idx.setter
+    def ones_idx(self, value: npt.NDArray[np.uint64]) -> None:
+        self._ones_idx = value
+
+    @property
+    def multi_idx(self) -> npt.NDArray[np.uint64]:  # type: ignore[override]
+        self._ensure_counts_loaded()
+        return self._multi_idx
+
+    @multi_idx.setter
+    def multi_idx(self, value: npt.NDArray[np.uint64]) -> None:
+        self._multi_idx = value
+
     def _read_ones_multi(self) -> tuple[npt.NDArray[np.uint32], npt.NDArray[np.uint32]]:
         from ._parquet import read_parquet_ones_multi
 
@@ -2031,8 +2117,8 @@ class PatternsSOneParquet(PatternsSOneFile):
         return read_parquet_patterns(
             self._fn,
             index_ranges,
-            self.ones_idx if self._init_idx else None,
-            self.multi_idx if self._init_idx else None,
+            self._ones_idx if self._init_idx else None,
+            self._multi_idx if self._init_idx else None,
             num_data=self.num_data,
             rg_pats=self.rg_pats,
             position_encoding=self.position_encoding,
@@ -2081,8 +2167,8 @@ class PatternsSOneParquet(PatternsSOneFile):
             read_parquet_patterns_with_counts(
                 self._fn,
                 index_ranges,
-                self.ones_idx if self._init_idx else None,
-                self.multi_idx if self._init_idx else None,
+                self._ones_idx if self._init_idx else None,
+                self._multi_idx if self._init_idx else None,
                 num_data=self.num_data,
                 rg_pats=self.rg_pats,
                 position_encoding=self.position_encoding,
@@ -2103,7 +2189,11 @@ class PatternsSOneParquet(PatternsSOneFile):
 
     def open(self) -> PatternsSOneParquetReadBuffer:
         """Open a persistent reader with its own Parquet file handle."""
-        return PatternsSOneParquetReadBuffer(self._fn)
+        return PatternsSOneParquetReadBuffer(
+            self._fn,
+            _cached_info=self._cache.get("file_info"),
+            _cached_stat=self._cache.get("file_stat"),
+        )
 
     @property
     def place_ones(self) -> npt.NDArray[np.uint32]:
@@ -2155,25 +2245,61 @@ class PatternsSOneParquet(PatternsSOneFile):
 
 
 class PatternsSOneParquetReadBuffer(PatternsSOneParquet):
-    def __init__(self, fn: str | Path):
-        import mmap
-
-        super().__init__(fn)
+    def __init__(
+        self,
+        fn: str | Path,
+        *,
+        _cached_info: tuple[dict[str, Any], npt.NDArray[np.int64]] | None = None,
+        _cached_stat: tuple[int, int] | None = None,
+    ):
+        self._fn = Path(fn).resolve()
+        self._cache: dict[str, Any] = {}
         self._fp: Any = None
-        self._mm: mmap.mmap | None = None
+        self._mm: Any = None
+        self._file_handle: Any = None
         try:
-            if self._fn.stat().st_size > 0:
-                with self._fn.open("rb") as fp:
-                    self._mm = mmap.mmap(fp.fileno(), 0, access=mmap.ACCESS_READ)
-                self._cache["mm"] = self._mm
-        except (OSError, ValueError):
-            pass
+            self._fp = self._fn.open("rb")
+            st = os.fstat(self._fp.fileno())
+            self._cache["fp"] = self._fp
+            self._cache["file_stat"] = (st.st_mtime_ns, st.st_size)
+            if (
+                _cached_info is not None
+                and _cached_stat is not None
+                and st.st_mtime_ns == _cached_stat[0]
+                and st.st_size == _cached_stat[1]
+            ):
+                self._cache["file_info"] = _cached_info
+                meta = _cached_info[0]
+            else:
+                from ._parquet import read_parquet_metadata
+
+                meta = read_parquet_metadata(self._fn, cache=self._cache)
+            self.num_data = int(meta["num_data"])
+            self.num_pix = int(meta["num_pix"])
+            self.pqversion = str(meta["version"])
+            self.position_encoding = str(meta["position_encoding"])
+            self.rg_pats = int(meta["rg_pats"])
+            self.shuffle = bool(meta["shuffle"])
+            self.payload_codec = str(meta["payload_codec"])
+            self._num_ones: int | None = meta.get("num_ones")
+            self._num_multi: int | None = meta.get("num_multi")
+            self.ndim = 2
+            self._init_idx = False
+        except BaseException:
+            self.close()
+            raise
 
     def __enter__(self) -> PatternsSOneParquetReadBuffer:
         return self
 
     def close(self) -> None:
+        mm_cached = self._cache.pop("mm", None)
         self._cache.clear()
+        if mm_cached is not None and mm_cached is not self._mm:
+            try:
+                mm_cached.close()
+            except Exception:
+                pass
         if self._mm is not None:
             self._mm.close()
             self._mm = None
@@ -2204,14 +2330,26 @@ def file_patterns(fn: Sequence[PATH_TYPE] | PATH_TYPE) -> PatternsSOneFile:
     assert isinstance(fn, (str, Path, H5Path))
     p = make_path(fn)
     if not isinstance(p, H5Path):
-        if h5py.is_hdf5(p):
-            p = h5path(p, "/")
-    if not isinstance(p, H5Path):
-        from ._parquet import is_parquet_file
+        from ._parquet import PARQUET_SUFFIXES, is_parquet_file
 
-        if is_parquet_file(p):
+        if p.suffix.lower() in PARQUET_SUFFIXES:
             return PatternsSOneParquet(p)
-        return PatternsSOneEMC(p)
+        head = b""
+        try:
+            with p.open("rb") as fp:
+                head = fp.read(8)
+        except OSError:
+            pass
+        if head == b"\x89HDF\r\n\x1a\n":
+            p = h5path(p, "/")
+        elif head[:4] == b"PAR1" and is_parquet_file(p):
+            return PatternsSOneParquet(p)
+        elif h5py.is_hdf5(p):
+            p = h5path(p, "/")
+        elif is_parquet_file(p):
+            return PatternsSOneParquet(p)
+        else:
+            return PatternsSOneEMC(p)
     entry = get_cache_entry(p.fn, p.gn)
     if entry is not None and entry.version is not None:
         version = entry.version

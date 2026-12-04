@@ -319,7 +319,22 @@ def check_h5path(s: PATH_TYPE) -> bool:
         return False
     if lf == 2:
         return True
-    return (Path(fn_gn[0]).suffix.lower() == ".h5") or h5py.is_hdf5(fn_gn[0])
+    p = Path(fn_gn[0])
+    suffix = p.suffix.lower()
+    if suffix == ".h5":
+        return True
+    if suffix in (".parquet", ".pq"):
+        return False
+    try:
+        with p.open("rb") as fp:
+            head = fp.read(8)
+        if head == b"\x89HDF\r\n\x1a\n":
+            return True
+        if head[:4] == b"PAR1":
+            return False
+    except OSError:
+        pass
+    return h5py.is_hdf5(fn_gn[0])
 
 
 def h5path(src: PATH_TYPE, group: str | None = None) -> H5Path:

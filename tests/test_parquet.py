@@ -603,3 +603,44 @@ def test_parquet_footer_lru_skips_reparse_and_single_worker_pipeline(
     finally:
         monkeypatch.setattr(rs, "parse_parquet_footer", orig_parse)
     assert ef.open_patterns(path)[:] == expected
+
+
+def test_parquet_init_idx_is_lazy_and_open_skips_is_hdf5(tmp_path: Path, monkeypatch):
+    import h5py
+
+    expected = _patterns(6)
+    path = tmp_path / "lazy_init.parquet"
+    expected.write(path, position_encoding="delta", compression="zstd", shuffle=True)
+
+    def fail_is_hdf5(_p):
+        pytest.fail("file_patterns() must not call h5py.is_hdf5() on .parquet files")
+
+    monkeypatch.setattr(h5py, "is_hdf5", fail_is_hdf5)
+    source = ef.file_patterns(path)
+    assert isinstance(source, ef.ParquetPatternFile)
+
+    orig_read_om = pq_mod.read_parquet_ones_multi
+    scan_calls = 0
+
+    def counting_read_om(*args, **kwargs):
+        nonlocal scan_calls
+        scan_calls += 1
+        return orig_read_om(*args, **kwargs)
+
+    monkeypatch.setattr(pq_mod, "read_parquet_ones_multi", counting_read_om)
+    source.init_idx()
+    assert scan_calls == 0
+    assert not source._init_idx
+
+    rows = np.array([15, 2, 11, 0])
+    with source.open() as reader:
+        assert reader[rows] == expected[rows]
+    assert scan_calls == 0
+
+    # Accessing count/offset attributes still materializes them on demand
+    np.testing.assert_array_equal(source.ones, expected.ones)
+    np.testing.assert_array_equal(source.multi, expected.multi)
+    np.testing.assert_array_equal(source.ones_idx, expected.ones_idx)
+    np.testing.assert_array_equal(source.multi_idx, expected.multi_idx)
+    assert scan_calls == 1
+    assert source._init_idx

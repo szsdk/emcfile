@@ -141,7 +141,10 @@ def _get_file_info(
         raise ValueError(f"Invalid or truncated Parquet file: {path}")
     with resolved.open("rb") as fp:
         head_sig = fp.read(min(64, st.st_size))
-        tail_read_len = min(40, st.st_size)
+        with _file_info_lock:
+            has_cached_entries = bool(_file_info_lru)
+        tail_probe = 40 if has_cached_entries else (4 << 20)
+        tail_read_len = min(tail_probe, st.st_size)
         if st.st_size <= len(head_sig):
             tail_raw = head_sig[-tail_read_len:]
         else:
@@ -169,10 +172,14 @@ def _get_file_info(
             if cached is not None:
                 if cache is not None:
                     cache["file_info"] = cached
+                    cache["file_stat"] = (st.st_mtime_ns, st.st_size)
                 return cached
 
-        fp.seek(st.st_size - fl - 8)
-        footer_bytes = fp.read(fl)
+        if fl + 8 <= len(tail_raw):
+            footer_bytes = tail_raw[-(fl + 8) : -8]
+        else:
+            fp.seek(st.st_size - fl - 8)
+            footer_bytes = fp.read(fl)
         if len(footer_bytes) != fl:
             raise ValueError(f"Invalid or truncated Parquet footer in {path}")
         parsed = rs.parse_parquet_footer(footer_bytes)
@@ -184,6 +191,7 @@ def _get_file_info(
                 _file_info_lru.pop(next(iter(_file_info_lru)))
         if cache is not None:
             cache["file_info"] = parsed
+            cache["file_stat"] = (st.st_mtime_ns, st.st_size)
         return parsed
 
 
@@ -194,8 +202,12 @@ def _get_or_open_mmap(
         mm_cached = cache.get("mm")
         if mm_cached is not None:
             return mm_cached, None, None
-        with path.open("rb") as fp_tmp:
-            mm_new = mmap.mmap(fp_tmp.fileno(), 0, access=mmap.ACCESS_READ)
+        fp_cached = cache.get("fp")
+        if fp_cached is not None:
+            mm_new = mmap.mmap(fp_cached.fileno(), 0, access=mmap.ACCESS_READ)
+        else:
+            with path.open("rb") as fp_tmp:
+                mm_new = mmap.mmap(fp_tmp.fileno(), 0, access=mmap.ACCESS_READ)
         cache["mm"] = mm_new
         return mm_new, None, None
     fp_local = path.open("rb")

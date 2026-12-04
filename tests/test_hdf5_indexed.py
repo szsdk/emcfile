@@ -85,6 +85,21 @@ def test_fallbacks(tmp_path, monkeypatch, codec):
     np.testing.assert_array_equal(ef.open_patterns(path)[2], expected[2])
 
 
+@pytest.mark.usefixtures("hdf5_fast")
+def test_h5_open_inherits_init_idx(tmp_path: Path, monkeypatch):
+    expected = _patterns(4)
+    path = tmp_path / "inherit_idx.h5"
+    expected.write(path, position_encoding="delta", compression="zstd", shuffle=True)
+    source = ef.open_patterns(path)
+    source.init_idx()
+    with source.open() as reader:
+        assert reader._init_idx
+        np.testing.assert_array_equal(reader.ones, expected.ones)
+        np.testing.assert_array_equal(reader.multi, expected.multi)
+        rows = np.array([10, 1, 5])
+        assert reader[rows] == expected[rows]
+
+
 def test_plan_unique_chunks_and_destination_order():
     offsets = np.array([0, 3, 3, 8, 9], "u8")
     chunks, boundaries, size = indexed._plan(

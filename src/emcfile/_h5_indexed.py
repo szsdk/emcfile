@@ -139,16 +139,47 @@ def indexed_read(group: Any, ranges: Any, ones_offsets: Any, multi_offsets: Any)
 
     rs = get_h5_rs()
     if _decode_chunk is _DEFAULT_DECODE_CHUNK and rs is not None and entry is not None:
-        if entry.tables is None or entry.mm is None:
+        use_chunk_tables = entry.tables is not None and entry.mm is not None
+        if not use_chunk_tables:
             if datasets is None:
                 datasets = [
                     group[name] for name in ("place_ones", "place_multi", "count_multi")
                 ]
-            build_chunk_tables(entry, datasets)
-            if entry.eligible is False:
-                return None
+            if all(ds.chunks is not None for ds in datasets):
+                total_chunks = sum(
+                    (int(ds.size) + int(ds.chunks[0]) - 1) // int(ds.chunks[0])
+                    for ds in datasets
+                )
+                # Building full chunk tables walks the entire HDF5 B-tree via
+                # H5Dchunk_iter (O(N_chunks)), which can take minutes on large
+                # Ceph files. Only build full tables when the selection covers a
+                # substantial fraction of the file or the file is small.
+                if total_chunks <= 2048:
+                    use_chunk_tables = True
+                else:
+                    est_needed = 0
+                    for ds, offs in zip(
+                        datasets, (ones_offsets, multi_offsets, multi_offsets)
+                    ):
+                        c_len = int(ds.chunks[0])
+                        needed_set: set[int] = set()
+                        for first, last in ranges:
+                            b = int(offs[int(first)])
+                            e = int(offs[int(last)])
+                            if e > b:
+                                for ci in range(b // c_len, (e - 1) // c_len + 1):
+                                    needed_set.add(ci)
+                        est_needed += len(needed_set)
+                    use_chunk_tables = (
+                        est_needed >= 4096 or est_needed * 4 >= total_chunks
+                    )
+            if use_chunk_tables:
+                build_chunk_tables(entry, datasets)
+                if entry.eligible is False:
+                    return None
         if (
-            entry.tables is not None
+            use_chunk_tables
+            and entry.tables is not None
             and entry.mm is not None
             and entry.chunk_lens is not None
         ):
@@ -188,11 +219,7 @@ def indexed_read(group: Any, ranges: Any, ones_offsets: Any, multi_offsets: Any)
         datasets = [
             group[name] for name in ("place_ones", "place_multi", "count_multi")
         ]
-    if any(
-        ds.chunks is None
-        or ds.id.get_num_chunks() != (ds.size + ds.chunks[0] - 1) // ds.chunks[0]
-        for ds in datasets
-    ):
+    if any(ds.chunks is None for ds in datasets):
         if entry is not None:
             entry.eligible = False
         return None
@@ -222,11 +249,23 @@ def indexed_read(group: Any, ranges: Any, ones_offsets: Any, multi_offsets: Any)
                     ]
 
             pending: Any = deque()
-            for start, spans in sorted(chunks.items()):
-                mask, payload = dataset.id.read_direct_chunk((start,))
-                pending.append(pool.submit(work, mask, payload, spans))
-                if len(pending) >= workers * 2:
-                    pending.popleft().result()
+            try:
+                for start, spans in sorted(chunks.items()):
+                    mask, payload = dataset.id.read_direct_chunk((start,))
+                    pending.append(pool.submit(work, mask, payload, spans))
+                    if len(pending) >= workers * 2:
+                        pending.popleft().result()
+            except (OSError, RuntimeError):
+                for future in pending:
+                    try:
+                        future.result()
+                    except Exception:
+                        pass
+                if dataset.id.get_num_chunks() != (dataset.size + n - 1) // n:
+                    if entry is not None:
+                        entry.eligible = False
+                    return None
+                raise
             for future in pending:
                 future.result()
             if index < 2:
